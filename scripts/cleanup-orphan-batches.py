@@ -54,7 +54,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
 
 import boto3
-
+from botocore.exceptions import ClientError
 
 STATUSES_TERMINAL = {"COMPLETED", "PARTIAL", "FAILED", "CANCELLED"}
 
@@ -181,29 +181,41 @@ def fix_gsi(table: Any, item: dict[str, Any]) -> None:
     )
 
 
-def force_fail(table: Any, item: dict[str, Any], now: datetime) -> None:
-    """停滞 PROCESSING を FAILED に強制遷移し、GSI1PK も揃える."""
+def force_fail(table: Any, item: dict[str, Any], now: datetime) -> bool:
+    """停滞 PROCESSING を FAILED に強制遷移し、GSI1PK も揃える.
+
+    ``ConditionExpression`` の競合で status が既に PROCESSING でなくなっていた
+    場合 (``ConditionalCheckFailedException``) は既に他の経路が終端させたものと
+    みなし、変更せず False を返す。1 件の競合で残りのアイテムの修復が止まらない。
+    """
     created_at = item["createdAt"]
     iso_now = now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now.microsecond // 1000:03d}Z"
     new_gsi1pk = expected_gsi1pk("FAILED", created_at)
-    table.update_item(
-        Key={"PK": item["PK"], "SK": item["SK"]},
-        UpdateExpression=(
-            "SET #status = :failed, #updatedAt = :now, #gsi1pk = :gsi1pk"
-        ),
-        ConditionExpression="#status = :processing",
-        ExpressionAttributeNames={
-            "#status": "status",
-            "#updatedAt": "updatedAt",
-            "#gsi1pk": "GSI1PK",
-        },
-        ExpressionAttributeValues={
-            ":failed": "FAILED",
-            ":processing": "PROCESSING",
-            ":now": iso_now,
-            ":gsi1pk": new_gsi1pk,
-        },
-    )
+    try:
+        table.update_item(
+            Key={"PK": item["PK"], "SK": item["SK"]},
+            UpdateExpression=(
+                "SET #status = :failed, #updatedAt = :now, #gsi1pk = :gsi1pk"
+            ),
+            ConditionExpression="#status = :processing",
+            ExpressionAttributeNames={
+                "#status": "status",
+                "#updatedAt": "updatedAt",
+                "#gsi1pk": "GSI1PK",
+            },
+            ExpressionAttributeValues={
+                ":failed": "FAILED",
+                ":processing": "PROCESSING",
+                ":now": iso_now,
+                ":gsi1pk": new_gsi1pk,
+            },
+        )
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            print(f"  skipped (status changed): {item.get('batchJobId', '?')}")
+            return False
+        raise
+    return True
 
 
 def fix_failed_totals(table: Any, item: dict[str, Any]) -> None:
@@ -535,25 +547,53 @@ def main() -> int:
     print(f"  停滞 PROCESSING:       {len(force_failable)}")
     print(f"  FAILED totals 不整合:  {len(failed_totals_fixable)}")
 
+    repair_errors = 0
     if args.fix_gsi:
+        applied = 0
         for item in fixable_gsi:
-            fix_gsi(table, item)
-        print(f"fix-gsi applied: {len(fixable_gsi)}")
+            try:
+                fix_gsi(table, item)
+                applied += 1
+            except Exception as exc:  # noqa: BLE001
+                repair_errors += 1
+                print(
+                    f"  failed (batchJobId={item.get('batchJobId', '?')}): {exc}"
+                )
+        print(f"fix-gsi applied: {applied}")
     elif args.force_fail:
         # force-fail 対象は GSI1PK も一緒に直るので fixable_gsi は除外しない
+        applied = 0
         for item in force_failable:
-            force_fail(table, item, now)
-        print(f"force-fail applied: {len(force_failable)}")
+            try:
+                if force_fail(table, item, now):
+                    applied += 1
+            except Exception as exc:  # noqa: BLE001
+                repair_errors += 1
+                print(
+                    f"  failed (batchJobId={item.get('batchJobId', '?')}): {exc}"
+                )
+        print(f"force-fail applied: {applied}")
     elif args.fix_failed_totals:
+        applied = 0
         for item in failed_totals_fixable:
-            fix_failed_totals(table, item)
-        print(f"fix-failed-totals applied: {len(failed_totals_fixable)}")
+            try:
+                fix_failed_totals(table, item)
+                applied += 1
+            except Exception as exc:  # noqa: BLE001
+                repair_errors += 1
+                print(
+                    f"  failed (batchJobId={item.get('batchJobId', '?')}): {exc}"
+                )
+        print(f"fix-failed-totals applied: {applied}")
     else:
         print(
             "dry-run: no changes written. "
             "--fix-gsi / --force-fail / --fix-failed-totals で適用",
         )
 
+    if repair_errors:
+        print(f"repair errors: {repair_errors}")
+        return 1
     return 0
 
 
